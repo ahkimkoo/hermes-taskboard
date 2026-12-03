@@ -1,5 +1,5 @@
-// Package uploads stores user-uploaded images either on local disk
-// (served back via /uploads/{name}) or on Aliyun OSS when configured.
+// Package uploads stores user-uploaded files on local disk by default
+// (served back via authenticated /uploads/{name}) or on Aliyun OSS when configured.
 package uploads
 
 import (
@@ -24,8 +24,8 @@ import (
 // PUTs to Aliyun OSS; otherwise it stores under dataDir/uploads/ and returns
 // a relative URL that the server can render.
 type Service struct {
-	LocalDir    string // absolute path: data/uploads/
-	PublicBase  string // e.g. "/uploads" — optional prefix for local URLs
+	LocalDir   string // absolute path: data/{username}/uploads/
+	PublicBase string // e.g. "/uploads" — optional prefix for local URLs
 
 	OSSEnabled     bool
 	OSSEndpoint    string
@@ -91,7 +91,10 @@ func (s *Service) ServeLocal(w http.ResponseWriter, r *http.Request, name string
 		http.Error(w, "stat failed", 500)
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	// The same /uploads/{hash} URL is resolved inside the authenticated user's
+	// private directory. Shared or browser caches must not replay one user's
+	// response after the active login changes.
+	w.Header().Set("Cache-Control", "private, no-store")
 	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
@@ -100,8 +103,8 @@ func (s *Service) ServeLocal(w http.ResponseWriter, r *http.Request, name string
 // putOSS uploads the blob to Aliyun OSS and returns its public URL.
 // Uses the v1 PUT Object signing:
 //
-//   Authorization: OSS <AccessKeyID>:<Base64(HMAC-SHA1(SignString, AccessKeySecret))>
-//   SignString = VERB + "\n" + Content-MD5 + "\n" + Content-Type + "\n" + Date + "\n" + CanonicalizedResource
+//	Authorization: OSS <AccessKeyID>:<Base64(HMAC-SHA1(SignString, AccessKeySecret))>
+//	SignString = VERB + "\n" + Content-MD5 + "\n" + Content-Type + "\n" + Date + "\n" + CanonicalizedResource
 func (s *Service) putOSS(ctx context.Context, name string, data []byte, contentType string) (string, error) {
 	client := s.HTTP
 	if client == nil {
@@ -168,7 +171,7 @@ func extForType(ct string) string {
 	case "image/webp":
 		return ".webp"
 	case "image/svg+xml", "image/svg":
-		return ".svg"
+		return ".bin"
 	// Audio
 	case "audio/mpeg", "audio/mp3":
 		return ".mp3"
@@ -218,4 +221,3 @@ func ExtForFilename(name string) string {
 	}
 	return strings.ToLower(name[dot:])
 }
-

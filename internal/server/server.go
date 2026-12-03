@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,10 +89,10 @@ func (s *Server) fsFor(w http.ResponseWriter, r *http.Request) (*fsstore.FS, str
 }
 
 // uploadsService builds a per-request uploads.Service from current config.
-func (s *Server) uploadsService() *uploads.Service {
+func (s *Server) uploadsService(username string) *uploads.Service {
 	c := s.Cfg.Snapshot()
 	return &uploads.Service{
-		LocalDir:       s.DataDir + "/uploads",
+		LocalDir:       filepath.Join(s.DataDir, username, "uploads"),
 		OSSEnabled:     c.OSS.Enabled && c.OSS.AccessKeyID != "" && (c.OSS.AccessKeySecret != "" || c.OSS.AccessKeySecretEnc != ""),
 		OSSEndpoint:    c.OSS.Endpoint,
 		OSSBucket:      c.OSS.Bucket,

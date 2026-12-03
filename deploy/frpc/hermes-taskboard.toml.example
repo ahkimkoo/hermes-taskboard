@@ -1,0 +1,13 @@
+# Frpc-Desktop proxy template (secrets and server config omitted).
+# Add this as an enabled TCP proxy in Frpc-Desktop.
+[[proxies]]
+name = "hermes-taskboard"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 1900
+remotePort = 7502
+
+[proxies.transport]
+useEncryption = true
+useCompression = false
+proxyProtocolVersion = ""

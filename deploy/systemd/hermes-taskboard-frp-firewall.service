@@ -1,0 +1,13 @@
+[Unit]
+Description=Restrict Hermes Taskboard FRP listener to hc-gateway Docker subnet
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '/usr/sbin/iptables -C INPUT -s 172.18.0.0/16 -p tcp --dport 7502 -j ACCEPT 2>/dev/null || /usr/sbin/iptables -I INPUT 1 -s 172.18.0.0/16 -p tcp --dport 7502 -j ACCEPT; /usr/sbin/iptables -C INPUT -p tcp --dport 7502 -j DROP 2>/dev/null || /usr/sbin/iptables -I INPUT 2 -p tcp --dport 7502 -j DROP'
+ExecStop=/bin/sh -c '/usr/sbin/iptables -D INPUT -p tcp --dport 7502 -j DROP 2>/dev/null || true; /usr/sbin/iptables -D INPUT -s 172.18.0.0/16 -p tcp --dport 7502 -j ACCEPT 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

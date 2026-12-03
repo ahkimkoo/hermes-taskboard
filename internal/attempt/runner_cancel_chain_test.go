@@ -1,12 +1,16 @@
 package attempt
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,10 +32,11 @@ import (
 //   - returns 404 "Previous response not found" for ids that were never
 //     completed (e.g. cancelled mid-stream), mirroring real Hermes behavior
 type fakeHermes struct {
-	mu           sync.Mutex
-	completed    map[string]bool // ids Hermes would keep as chain anchors
-	seenPrevIDs  []string        // previous_response_id received on each call
-	nextID       atomic.Int32
+	mu          sync.Mutex
+	completed   map[string]bool // ids Hermes would keep as chain anchors
+	seenPrevIDs []string        // previous_response_id received on each call
+	seenInputs  []any           // input payload received on each call
+	nextID      atomic.Int32
 	// mode controls the next stream's outcome: "complete" or "cancel".
 	// In "cancel" mode the handler sends response.created then hangs until
 	// the HTTP client (runner) disconnects — simulating the user hitting Stop.
@@ -62,6 +67,12 @@ func (f *fakeHermes) seen() []string {
 	return append([]string(nil), f.seenPrevIDs...)
 }
 
+func (f *fakeHermes) inputs() []any {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]any(nil), f.seenInputs...)
+}
+
 func (f *fakeHermes) markCompleted(id string) {
 	f.mu.Lock()
 	f.completed[id] = true
@@ -79,6 +90,7 @@ func (f *fakeHermes) handle(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	f.seenPrevIDs = append(f.seenPrevIDs, prev)
+	f.seenInputs = append(f.seenInputs, body["input"])
 	mode := f.mode
 	validPrev := prev == "" || f.completed[prev]
 	f.mu.Unlock()
@@ -271,6 +283,85 @@ func (h *testHarness) runCompletedTurn(attemptID, input string) {
 // -----------------------------------------------------------------------
 // Tests
 // -----------------------------------------------------------------------
+
+func TestLocalImagesFailClosedWhenCombinedPayloadIsTooLarge(t *testing.T) {
+	h := newHarness(t)
+	localDir := filepath.Join(h.runner.FS.UserRoot(h.username), "uploads")
+	if err := os.MkdirAll(localDir, 0o700); err != nil {
+		t.Fatalf("mkdir uploads: %v", err)
+	}
+	chunk := bytes.Repeat([]byte{0x7f}, 3*1024*1024)
+	for _, name := range []string{"one.png", "two.png"} {
+		if err := os.WriteFile(filepath.Join(localDir, name), chunk, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	_, err := h.runner.responseInput(h.username, "![one](/uploads/one.png)\n![two](/uploads/two.png)")
+	if err == nil || !strings.Contains(err.Error(), "combined") {
+		t.Fatalf("expected combined image-size error, got %v", err)
+	}
+}
+
+func TestMissingLocalImageFailsClosed(t *testing.T) {
+	h := newHarness(t)
+	attID := h.newAttempt()
+
+	err := h.runner.runOnce(context.Background(), h.username, attID, "inspect\n\n![missing](/uploads/missing.png)", true)
+	if err == nil || !strings.Contains(err.Error(), "missing.png") {
+		t.Fatalf("expected missing local image to block dispatch, got %v", err)
+	}
+	if got := len(h.fake.inputs()); got != 0 {
+		t.Fatalf("Hermes must not receive a request when a referenced local image is missing; got %d", got)
+	}
+}
+
+func TestLocalImageMarkdownIsSentAsInputImage(t *testing.T) {
+	h := newHarness(t)
+	attID := h.newAttempt()
+
+	localDir := filepath.Join(h.runner.FS.UserRoot(h.username), "uploads")
+	if err := os.MkdirAll(localDir, 0o700); err != nil {
+		t.Fatalf("mkdir uploads: %v", err)
+	}
+	imageBytes := []byte("\x89PNG\r\n\x1a\nlocal-image")
+	if err := os.WriteFile(filepath.Join(localDir, "sample.png"), imageBytes, 0o600); err != nil {
+		t.Fatalf("write image: %v", err)
+	}
+
+	h.runCompletedTurn(attID, "inspect this screenshot\n\n![sample](/uploads/sample.png)")
+
+	inputs := h.fake.inputs()
+	if len(inputs) != 1 {
+		t.Fatalf("expected one Hermes input, got %d", len(inputs))
+	}
+	messages, ok := inputs[0].([]any)
+	if !ok || len(messages) != 1 {
+		t.Fatalf("expected one Responses user message, got %#v", inputs[0])
+	}
+	message, _ := messages[0].(map[string]any)
+	if message["role"] != "user" {
+		t.Fatalf("expected user role, got %#v", message)
+	}
+	parts, ok := message["content"].([]any)
+	if !ok || len(parts) != 2 {
+		t.Fatalf("expected text + image content parts, got %#v", message["content"])
+	}
+	textPart, _ := parts[0].(map[string]any)
+	if textPart["type"] != "input_text" || strings.Contains(fmt.Sprint(textPart["text"]), "/uploads/sample.png") {
+		t.Fatalf("local image markdown should be removed from text part: %#v", textPart)
+	}
+	imagePart, _ := parts[1].(map[string]any)
+	imageURL, _ := imagePart["image_url"].(string)
+	if imagePart["type"] != "input_image" || !strings.HasPrefix(imageURL, "data:image/png;base64,") {
+		t.Fatalf("expected inline input_image data URL, got %#v", imagePart)
+	}
+	encoded := strings.TrimPrefix(imageURL, "data:image/png;base64,")
+	decoded, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil || !bytes.Equal(decoded, imageBytes) {
+		t.Fatalf("image data mismatch: err=%v decoded=%q", err, decoded)
+	}
+}
 
 // TestCancelDoesNotPersistStaleResponseID verifies the fix: when a turn is
 // cancelled before response.completed fires, LatestResponseID must NOT be

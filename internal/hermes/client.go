@@ -5,6 +5,7 @@
 //   - GET  /v1/runs/{run_id}/events                   SSE stream of run events
 //   - GET  /v1/models                                 list configured model profiles
 //   - GET  /health, /health/detailed                  health check
+//
 // The client deliberately stays schema-light: Hermes event fields are forwarded as opaque maps.
 package hermes
 
@@ -34,7 +35,7 @@ type ResponseRequest struct {
 	Conversation       string
 	PreviousResponseID string
 	Model              string
-	Input              string
+	Input              any
 	SystemPrompt       string
 	Stream             bool
 }
@@ -58,9 +59,9 @@ type HealthStatus struct {
 }
 
 type Model struct {
-	ID      string         `json:"id"`
-	Object  string         `json:"object,omitempty"`
-	Raw     map[string]any `json:"-"`
+	ID     string         `json:"id"`
+	Object string         `json:"object,omitempty"`
+	Raw    map[string]any `json:"-"`
 }
 
 // Client talks to one Hermes API server.
@@ -79,9 +80,9 @@ func NewClient(serverID, baseURL, apiKey string) *Client {
 		HTTP: &http.Client{
 			Timeout: 0, // streams have their own ctx
 			Transport: &http.Transport{
-				MaxIdleConns:        32,
-				MaxConnsPerHost:     16,
-				IdleConnTimeout:     90 * time.Second,
+				MaxIdleConns:          32,
+				MaxConnsPerHost:       16,
+				IdleConnTimeout:       90 * time.Second,
 				ResponseHeaderTimeout: 30 * time.Second,
 			},
 		},
@@ -167,9 +168,9 @@ func (c *Client) Models(ctx context.Context) ([]Model, error) {
 // text/event-stream and returned via RawStream for the caller to consume.
 func (c *Client) CreateResponse(ctx context.Context, req ResponseRequest) (*ResponseCreateResult, error) {
 	body := map[string]any{
-		"model":        req.Model,
-		"input":        req.Input,
-		"stream":       req.Stream,
+		"model":  req.Model,
+		"input":  req.Input,
+		"stream": req.Stream,
 	}
 	// Hermes refuses `conversation` and `previous_response_id` together:
 	//   400 Bad Request: Cannot use both 'conversation' and 'previous_response_id'
@@ -204,7 +205,7 @@ func (c *Client) CreateResponse(ctx context.Context, req ResponseRequest) (*Resp
 	if !req.Stream {
 		defer resp.Body.Close()
 		var data struct {
-			ID   string `json:"id"`
+			ID    string `json:"id"`
 			RunID string `json:"run_id,omitempty"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {

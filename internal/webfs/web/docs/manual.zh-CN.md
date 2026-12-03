@@ -30,8 +30,8 @@
 字段说明:
 
 - **标题** *(必填)* — 卡片上显示的简短描述
-- **描述** *(可选)* — Markdown 格式,支持**多种文件**粘贴 / 拖拽 / 选择上传(需先在设置里配 Aliyun OSS,否则上传被禁):
-  - 图片(`png/jpg/gif/webp/svg`)→ 插入 `![](url)`,在描述里直接渲染
+- **描述** *(可选)* — Markdown 格式，支持文件粘贴／拖拽／选择上传。默认保存在当前用户的本机目录 `data/{用户名}/uploads/`；派发任务时，本地图片会以多模态 `input_image` 发送给 Hermes。只有需要公网 URL 或跨机器共享时才配置阿里云 OSS：
+  - 图片(`png/jpg/gif/webp`)→ 插入 `![](url)`,在描述里直接渲染
   - 音频(`mp3/wav/m4a`)→ 插入 `[🎵 文件名](url)`
   - 视频(`mp4/mov/avi/webm`)→ 插入 `[🎬 文件名](url)`
   - 文档(`pdf/doc/docx/xls/xlsx/ppt/pptx/txt/md`)→ 插入 `[📄 文件名](url)`
@@ -166,17 +166,15 @@ Attempt 跑起来后:
   - `needs_input` — Attempt 状态变成等输入时
   - `done` — Attempt 终结(完成/失败/取消)时
 
-### 6.6 OSS(图片上传)
+### 6.6 OSS（可选远程存储）
 
-任务描述里贴图需要这个。Hermes 接收的是文本,所以图片必须放在 LLM 能 fetch 的公开 URL —— taskboard 本机不能托管,得走 Aliyun OSS。
+默认无需配置OSS：上传文件保存在当前用户的`data/{用户名}/uploads/`，页面通过登录态访问；派发任务时，本地图片会转为多模态`input_image`直接发送给Hermes。
 
-- **启用 / 关闭**
+只有需要公网URL或跨机器共享时，才启用阿里云OSS。启用后新上传文件改存OSS：
 - **Endpoint** — 比如 `oss-cn-shanghai.aliyuncs.com`
 - **Bucket / AccessKey ID / Secret** — 阿里云子账号凭据
 - **路径前缀** — 图片在 bucket 里的目录,比如 `taskboard/`
 - **公网访问 base** — 拼成最终 URL 的前缀,比如 `https://你-cdn.com/taskboard/`
-
-不启用 OSS 时,粘贴 / 拖拽图片会被 UI 拒绝。
 
 ### 6.7 访问控制与用户
 
@@ -189,7 +187,7 @@ Attempt 跑起来后:
 **管理员 vs 普通用户。** 管理员看到的任务面板和普通用户一样(只看到自己的),不同的是多了几个专属面板:
 - **用户管理** —— 添加、重置密码、禁用/启用、删除。
 - **全局 / 调度** —— 扫描间隔、全局并发上限。
-- **第三方集成**(OSS)—— 阿里云 OSS 凭据,用于图片上传。
+- **第三方集成**（可选 OSS）—— 需要公网URL或跨机器共享时使用；本地上传不依赖OSS。
 - **归档** —— 自动清理天数。
 - **从文件重新加载配置** —— 重新读取 `data/config.yaml` 和每个 `data/*/config.yaml`,不用重启进程。
 

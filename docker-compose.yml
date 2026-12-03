@@ -1,0 +1,17 @@
+services:
+  hermes-taskboard:
+    build:
+      context: .
+      args:
+        VERSION: local
+    image: hermes-taskboard:local
+    container_name: hermes-taskboard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:1900:1900"
+    environment:
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

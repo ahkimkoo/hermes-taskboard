@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -1168,9 +1169,14 @@ func (s *Server) hGetSettings(w http.ResponseWriter, r *http.Request) {
 	c := s.Cfg.Snapshot()
 	hasSecret := c.OSS.AccessKeySecret != "" || c.OSS.AccessKeySecretEnc != ""
 	ossOK := c.OSS.Enabled && c.OSS.AccessKeyID != "" && hasSecret
+	uploadStorage := "local"
+	if ossOK {
+		uploadStorage = "oss"
+	}
 	if !u.IsAdmin {
 		writeJSON(w, 200, map[string]any{
-			"upload_enabled": ossOK,
+			"upload_enabled": true,
+			"upload_storage": uploadStorage,
 			"oss": map[string]any{
 				"enabled": ossOK,
 			},
@@ -1182,7 +1188,8 @@ func (s *Server) hGetSettings(w http.ResponseWriter, r *http.Request) {
 	ossOut.AccessKeySecret = ""
 	ossOut.AccessKeySecretEnc = ""
 	writeJSON(w, 200, map[string]any{
-		"upload_enabled": ossOK,
+		"upload_enabled": true,
+		"upload_storage": uploadStorage,
 		"scheduler":      c.Scheduler,
 		"archive":        c.Archive,
 		"server":         c.Server,
@@ -1483,16 +1490,14 @@ func (s *Server) hUploadFile(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
-	cur := s.Cfg.Snapshot()
-	ossOK := cur.OSS.Enabled && cur.OSS.AccessKeyID != "" && (cur.OSS.AccessKeySecret != "" || cur.OSS.AccessKeySecretEnc != "")
-	if !ossOK {
-		writeJSON(w, 503, map[string]any{
-			"code":    "upload_disabled",
-			"message": "uploads require a reachable file host (Aliyun OSS) in Settings → Integrations",
-		})
+	_, username, ok := s.fsFor(w, r)
+	if !ok {
 		return
 	}
-	const maxUpload = 4 << 30
+	// Keep authenticated uploads bounded in memory. uploads.Service currently
+	// hashes and stores a byte slice, so accepting multi-gigabyte bodies here
+	// would let one request exhaust the process before storage is attempted.
+	const maxUpload = 64 << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxUpload)
 	if err := r.ParseMultipartForm(maxUpload); err != nil {
 		writeErr(w, 400, err)
@@ -1509,18 +1514,12 @@ func (s *Server) hUploadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errors.New("file type not allowed"))
 		return
 	}
-	buf := make([]byte, 0, hdr.Size)
-	tmp := make([]byte, 32*1024)
-	for {
-		n, err := file.Read(tmp)
-		if n > 0 {
-			buf = append(buf, tmp[:n]...)
-		}
-		if err != nil {
-			break
-		}
+	buf, err := io.ReadAll(file)
+	if err != nil {
+		writeErr(w, 400, err)
+		return
 	}
-	svc := s.uploadsService()
+	svc := s.uploadsService(username)
 	ctx, cancel := contextWithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	url, err := svc.Put(ctx, buf, ct, hdr.Filename)
@@ -1536,8 +1535,19 @@ func (s *Server) hUploadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func uploadTypeAllowed(contentType, filename string) bool {
-	ct := strings.ToLower(contentType)
-	if strings.HasPrefix(ct, "image/") || strings.HasPrefix(ct, "audio/") || strings.HasPrefix(ct, "video/") {
+	bare := strings.ToLower(contentType)
+	if i := strings.IndexByte(bare, ';'); i >= 0 {
+		bare = strings.TrimSpace(bare[:i])
+	}
+	if strings.HasPrefix(bare, "image/") {
+		switch bare {
+		case "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp":
+			return true
+		default:
+			return false
+		}
+	}
+	if strings.HasPrefix(bare, "audio/") || strings.HasPrefix(bare, "video/") {
 		return true
 	}
 	docMIMEs := map[string]bool{
@@ -1547,8 +1557,8 @@ func uploadTypeAllowed(contentType, filename string) bool {
 		"application/msword": true,
 		"application/vnd.openxmlformats-officedocument.wordprocessingml.document": true,
 		"application/vnd.ms-excel": true,
-		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":       true,
-		"application/vnd.ms-powerpoint":                                            true,
+		"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet":         true,
+		"application/vnd.ms-powerpoint":                                             true,
 		"application/vnd.openxmlformats-officedocument.presentationml.presentation": true,
 		"application/zip":              true,
 		"application/x-zip-compressed": true,
@@ -1558,16 +1568,12 @@ func uploadTypeAllowed(contentType, filename string) bool {
 		"application/x-gzip":           true,
 		"application/x-tar":            true,
 	}
-	bare := ct
-	if i := strings.IndexByte(bare, ';'); i >= 0 {
-		bare = strings.TrimSpace(bare[:i])
-	}
 	if docMIMEs[bare] {
 		return true
 	}
 	ext := strings.ToLower(filepath.Ext(filename))
 	switch ext {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp",
 		".mp3", ".wav", ".m4a", ".flac", ".mp4", ".mov", ".avi", ".webm",
 		".pdf", ".txt", ".md", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
 		".zip", ".rar", ".gz", ".tar", ".tgz":
@@ -1581,8 +1587,12 @@ func (s *Server) hUploadServe(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", 405)
 		return
 	}
+	_, username, ok := s.fsFor(w, r)
+	if !ok {
+		return
+	}
 	name := strings.TrimPrefix(r.URL.Path, "/uploads/")
-	s.uploadsService().ServeLocal(w, r, name)
+	s.uploadsService(username).ServeLocal(w, r, name)
 }
 
 // ---------------- static ----------------

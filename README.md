@@ -48,7 +48,7 @@ Frontend:
 
 - **6-column board** with drag-to-reorder and drag-to-transition (mobile: drag a card onto a column tab to move it cross-column).
 - **Chat mode** — conversation-centric alternative to the board. Drawer-style sidebar with accordion panels, full-height chat workspace with collapsible task header, real-time event stream, and pinned input bar. Switch between Board / Chat in the top-right.
-- **Markdown task descriptions** with file paste / drop / pick — images, video, audio, documents, archives (gated behind Aliyun OSS).
+- **File paste / drop / pick** — files are stored locally under `data/{username}/uploads/` by default. Local images are embedded as multimodal `input_image` data when dispatched to Hermes; Aliyun OSS is an optional remote-storage override.
 - **Bilingual UI** — `zh-CN` / `en`, hot-swap without reload.
 - **Dark / light theme** toggle.
 - **Tag system prompts** — every tag can carry a system prompt that gets injected into the Hermes call.
@@ -331,7 +331,7 @@ Hermes Agent 本身负责调用工具、编辑文件、执行 shell 命令。本
 
 - **6 列看板**，列内拖动排序、跨列拖动迁移（手机端把卡片拖到顶部 tab 即可跨列）。
 - **聊天模式** —— 以对话为中心的全新界面。抽屉式侧边栏按状态分组任务，主区域展示全屏聊天界面，任务信息悬浮置顶可收起，实时事件流 + 固定输入框。右上角 Board / Chat 一键切换。
-- **任务描述支持 Markdown**，可粘贴/拖拽图片（需先在设置里配 Aliyun OSS）。
+- **文件粘贴／拖拽／选择** —— 默认保存到本机 `data/{用户名}/uploads/`；派发任务时，本地图片会作为多模态 `input_image` 直接传给 Hermes。阿里云 OSS 只作为可选的远程存储。
 - **中英双语**实时切换。
 - **暗 / 亮主题**切换。
 - **标签 System Prompt** —— 每个标签可以挂一段系统提示，跑挂了该标签的任务时自动注入。

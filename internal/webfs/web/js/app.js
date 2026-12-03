@@ -396,9 +396,9 @@ const NewTaskModal = {
 // ---- File upload helpers shared by the chat input ----
 
 const CHAT_HASH_RE = /^([0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
-const CHAT_UPLOAD_ACCEPT = 'image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.gz,.tar,.tgz';
+const CHAT_UPLOAD_ACCEPT = '.jpg,.jpeg,.png,.gif,.webp,.bmp,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.gz,.tar,.tgz';
 const CHAT_UPLOAD_EXTS = new Set([
-  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.svg', '.bmp',
+  '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp',
   '.mp4', '.mov', '.avi', '.webm',
   '.mp3', '.wav', '.m4a', '.flac',
   '.pdf', '.txt', '.md', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx',
@@ -425,8 +425,10 @@ function chatFileCategory(file) {
 
 function chatFileOk(file) {
   const mt = (file.type || '').toLowerCase();
-  if (mt.startsWith('image/') || mt.startsWith('video/') || mt.startsWith('audio/')) return true;
   const ext = '.' + (file.name || '').split('.').pop().toLowerCase();
+  if (mt.startsWith('image/')) return ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'].includes(mt);
+  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'].includes(ext)) return true;
+  if (mt.startsWith('video/') || mt.startsWith('audio/')) return true;
   return CHAT_UPLOAD_EXTS.has(ext);
 }
 
@@ -963,11 +965,8 @@ const TaskModal = {
                               :placeholder="$t('placeholder.send_message')"
                               @keydown="onInputKeydown"
                               @input="autoGrowInput"></textarea>
-                    <!-- Image upload — only surfaced when OSS is wired up;
-                         without a public URL Hermes can't actually fetch
-                         what the user pastes (the LLM provider can't reach
-                         localhost). Reuses the same /api/uploads endpoint
-                         that DescriptionEditor uses. -->
+                    <!-- File upload. The backend stores files locally by
+                         default and switches to OSS only when configured. -->
                     <button v-if="$root.imageUploadEnabled"
                             type="button"
                             class="ghost img-upload-btn"
@@ -2429,11 +2428,7 @@ const App = {
     isLogin() { return state.route === '/login'; },
     imageUploadEnabled() {
       const s = state.settings || {};
-      if (typeof s.upload_enabled === 'boolean') {
-        return s.upload_enabled;
-      }
-      const oss = s.oss || {};
-      return !!(oss.enabled && s.oss_has_secret);
+      return s.upload_enabled !== false;
     },
     grouped() {
       const out = {};

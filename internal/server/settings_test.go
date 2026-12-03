@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -88,6 +90,24 @@ func newTestServer(t *testing.T) *serverHarness {
 	}
 }
 
+func TestUploadTypeAllowlistRejectsUnsupportedImages(t *testing.T) {
+	for _, tc := range []struct {
+		contentType string
+		filename    string
+		want        bool
+	}{
+		{"image/png", "x.png", true},
+		{"image/jpeg", "x.jpg", true},
+		{"image/bmp", "x.bmp", true},
+		{"image/svg+xml", "x.svg", false},
+		{"image/tiff", "x.tiff", false},
+	} {
+		if got := uploadTypeAllowed(tc.contentType, tc.filename); got != tc.want {
+			t.Errorf("uploadTypeAllowed(%q, %q)=%v, want %v", tc.contentType, tc.filename, got, tc.want)
+		}
+	}
+}
+
 func TestGetSettingsUnauthenticated(t *testing.T) {
 	h := newTestServer(t)
 
@@ -164,7 +184,7 @@ func TestGetSettingsRegularUserWithOSS(t *testing.T) {
 func TestGetSettingsRegularUserWithoutOSS(t *testing.T) {
 	h := newTestServer(t)
 
-	// OSS disabled
+	// Local uploads remain available when OSS is disabled.
 	err := h.cfg.Mutate(func(c *config.Config) error {
 		c.OSS.Enabled = false
 		return nil
@@ -187,8 +207,11 @@ func TestGetSettingsRegularUserWithoutOSS(t *testing.T) {
 		t.Fatalf("unmarshal json: %v", err)
 	}
 
-	if uploadEnabled, ok := res["upload_enabled"].(bool); !ok || uploadEnabled {
-		t.Errorf("expected upload_enabled: false, got %#v", res["upload_enabled"])
+	if uploadEnabled, ok := res["upload_enabled"].(bool); !ok || !uploadEnabled {
+		t.Errorf("expected local upload_enabled: true without OSS, got %#v", res["upload_enabled"])
+	}
+	if storage, _ := res["upload_storage"].(string); storage != "local" {
+		t.Errorf("expected upload_storage local, got %#v", res["upload_storage"])
 	}
 	ossMap, _ := res["oss"].(map[string]any)
 	if ossMap["enabled"] == true {
@@ -278,10 +301,10 @@ func TestGetAndPutSettingsAdmin(t *testing.T) {
 	}
 }
 
-func TestUploadAuthAndGating(t *testing.T) {
+func TestUploadAuthAndLocalFallback(t *testing.T) {
 	h := newTestServer(t)
 
-	// Unauthenticated request to /api/uploads: 401
+	// Unauthenticated request to /api/uploads: 401.
 	unauthReq := httptest.NewRequest("POST", "/api/uploads", nil)
 	unauthW := httptest.NewRecorder()
 	h.srv.Handler().ServeHTTP(unauthW, unauthReq)
@@ -289,20 +312,65 @@ func TestUploadAuthAndGating(t *testing.T) {
 		t.Fatalf("expected 401 for unauthenticated upload, got %d", unauthW.Code)
 	}
 
-	// Regular user when OSS is disabled: 503 upload_disabled
-	regReq := httptest.NewRequest("POST", "/api/uploads", nil)
+	// Authenticated users can upload locally when OSS is disabled.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	part, err := mw.CreateFormFile("file", "pixel.png")
+	if err != nil {
+		t.Fatalf("create multipart: %v", err)
+	}
+	png := []byte("\x89PNG\r\n\x1a\nlocal-image")
+	if _, err := part.Write(png); err != nil {
+		t.Fatalf("write multipart: %v", err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart: %v", err)
+	}
+
+	regReq := httptest.NewRequest("POST", "/api/uploads", &body)
+	regReq.Header.Set("Content-Type", mw.FormDataContentType())
 	regReq = regReq.WithContext(auth.WithUser(regReq.Context(), h.regular))
 	regW := httptest.NewRecorder()
 	h.srv.Handler().ServeHTTP(regW, regReq)
-	if regW.Code != http.StatusServiceUnavailable {
-		t.Fatalf("expected 503 upload_disabled for regular user without OSS, got %d", regW.Code)
+	if regW.Code != http.StatusOK {
+		t.Fatalf("expected 200 local upload without OSS, got %d: %s", regW.Code, regW.Body.String())
 	}
 	var res map[string]any
 	if err := json.Unmarshal(regW.Body.Bytes(), &res); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if res["code"] != "upload_disabled" {
-		t.Fatalf("expected code: upload_disabled, got %#v", res)
+	if res["storage"] != "local" {
+		t.Fatalf("expected local storage, got %#v", res)
+	}
+	if _, err := os.Stat(filepath.Join(h.srv.DataDir, h.regular.Username, "uploads")); err != nil {
+		t.Fatalf("expected per-user local upload directory: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(h.srv.DataDir, "uploads")); !os.IsNotExist(err) {
+		t.Fatalf("upload must not be stored in shared top-level directory, err=%v", err)
+	}
+	urlPath, _ := res["url"].(string)
+	if urlPath == "" {
+		t.Fatalf("missing uploaded URL: %#v", res)
+	}
+
+	getReq := httptest.NewRequest("GET", urlPath, nil)
+	getReq = getReq.WithContext(auth.WithUser(getReq.Context(), h.regular))
+	getW := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(getW, getReq)
+	if getW.Code != http.StatusOK || !bytes.Equal(getW.Body.Bytes(), png) {
+		t.Fatalf("local upload was not retrievable: status=%d body=%q", getW.Code, getW.Body.Bytes())
+	}
+	if got := getW.Header().Get("Cache-Control"); got != "private, no-store" {
+		t.Fatalf("authenticated upload must not be publicly cached, got %q", got)
+	}
+
+	// The same relative URL resolves inside the authenticated user's storage;
+	// another user must not be able to read the uploader's file.
+	otherReq := httptest.NewRequest("GET", urlPath, nil)
+	otherReq = otherReq.WithContext(auth.WithUser(otherReq.Context(), h.admin))
+	otherW := httptest.NewRecorder()
+	h.srv.Handler().ServeHTTP(otherW, otherReq)
+	if otherW.Code != http.StatusNotFound {
+		t.Fatalf("cross-user upload access must return 404, got %d", otherW.Code)
 	}
 }
-

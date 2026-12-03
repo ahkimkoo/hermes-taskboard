@@ -30,8 +30,8 @@ Click **+ New task** in the top-right (on mobile, the floating `+` in the bottom
 Fields:
 
 - **Title** *(required)* — short label shown on the card
-- **Description** *(optional)* — markdown, supports paste / drop / pick of:
-  - Images (`png/jpg/gif/webp/svg`) → inserted as `![](url)`, render inline in the preview
+- **Description** *(optional)* — markdown with file paste / drop / pick. Files are stored under the current user's `data/{username}/uploads/` by default; local images are sent to Hermes as multimodal `input_image` parts. Configure OSS only for public URLs or cross-machine sharing:
+  - Images (`png/jpg/gif/webp`) → inserted as `![](url)`, render inline in the preview
   - Audio (`mp3/wav/m4a`) → `[🎵 filename](url)`
   - Video (`mp4/mov/avi/webm`) → `[🎬 filename](url)`
   - Documents (`pdf/doc/docx/xls/xlsx/ppt/pptx/txt/md`) → `[📄 filename](url)`
@@ -168,11 +168,11 @@ Library of tag definitions.
   - `needs_input` — when an Attempt's state flips to needs-input
   - `done` — when an Attempt terminates (completed / failed / cancelled)
 
-### 6.6 OSS (image uploads)
+### 6.6 OSS (optional remote storage)
 
-Pasting images into a task description requires this. Hermes is given the description as text, so embedded images need to be at a public URL the LLM can fetch — the local taskboard server can't host them, hence Aliyun OSS.
+No OSS configuration is required by default. Uploads are stored under the current user's `data/{username}/uploads/`, served through the authenticated app, and local images are converted to multimodal `input_image` parts when dispatched to Hermes.
 
-- **Enabled** toggle
+Enable Aliyun OSS only when you need public URLs or cross-machine sharing. When enabled, new uploads use OSS instead:
 - **Endpoint** — e.g. `oss-cn-shanghai.aliyuncs.com`
 - **Bucket / AccessKey ID / Secret** — Aliyun sub-account credentials
 - **Path prefix** — folder inside the bucket, e.g. `taskboard/`
@@ -191,7 +191,7 @@ Login is always on. The board ships a default admin (`admin` / `admin123`) on fi
 **Admin vs. regular user.** Admins see the same tasks column as any user (their own), plus admin-only panels:
 - **Users** — invite, reset password, disable/enable, delete.
 - **Global / Scheduler** — scan interval, global concurrency cap.
-- **Integrations** (OSS) — Aliyun OSS credentials for image uploads.
+- **Integrations** (optional OSS) — only for public URLs or cross-machine sharing; local uploads do not require OSS.
 - **Archive** — auto-purge retention.
 - **Reload config from file** — re-scan `data/config.yaml` + every `data/*/config.yaml` without a restart.
 

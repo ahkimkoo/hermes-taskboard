@@ -9,8 +9,10 @@
 //   doc     → [📄 name.pdf](url)
 //   archive → [📦 name.zip](url)
 //
-// Hermes consumes the description as text, so a public URL is required —
-// the editor disables uploads unless Aliyun OSS is configured.
+// Files are stored locally by default. When Aliyun OSS is configured, the
+// backend returns a public URL instead; the editor uses the same Markdown form
+// either way. Local images are converted to Responses input_image data URLs
+// when a task is dispatched to Hermes.
 
 import { api } from './api.js';
 import { t } from './i18n.js';
@@ -19,7 +21,7 @@ import { renderMarkdown } from './markdown.js';
 // Extensions accepted by the file picker. The browser's `accept` attribute
 // also takes MIME wildcards so we mix both to be friendly with what the
 // system file dialog suggests.
-const ACCEPT_ATTR = 'image/*,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.gz,.tar,.tgz';
+const ACCEPT_ATTR = '.jpg,.jpeg,.png,.gif,.webp,.bmp,video/*,audio/*,.pdf,.txt,.md,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.rar,.gz,.tar,.tgz';
 const DOC_MIMES = new Set([
   'application/pdf',
   'text/plain',
@@ -88,12 +90,14 @@ function nextCounterInText(text, category) {
 function isUploadable(file) {
   if (!file) return false;
   const mt = (file.type || '').toLowerCase();
-  if (mt.startsWith('image/')) return true;
+  const ext = fileExt(file.name);
+  if (mt.startsWith('image/')) return ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/bmp'].includes(mt);
+  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp'].includes(ext)) return true;
   if (mt.startsWith('video/')) return true;
   if (mt.startsWith('audio/')) return true;
   const bare = mt.split(';')[0].trim();
   if (DOC_MIMES.has(bare)) return true;
-  if (DOC_EXTS.has(fileExt(file.name))) return true;
+  if (DOC_EXTS.has(ext)) return true;
   return false;
 }
 
@@ -121,11 +125,9 @@ export const DescriptionEditor = {
     modelValue: { type: String, default: '' },
     placeholder: { type: String, default: '' },
     rows: { type: Number, default: 8 },
-    // Upload is only useful when backed by a publicly-reachable URL;
-    // Hermes just forwards the markdown as a string to the underlying LLM
-    // which can't fetch localhost. Parent should pass true only when
-    // Aliyun OSS (or equivalent CDN) is configured.
-    imageUploadEnabled: { type: Boolean, default: false },
+    // The backend always supports authenticated local storage. OSS is an
+    // optional remote/public storage override, not a prerequisite.
+    imageUploadEnabled: { type: Boolean, default: true },
   },
   emits: ['update:modelValue'],
   data() { return { tab: 'write', uploading: false, dragOver: false, warnedNoUpload: false }; },

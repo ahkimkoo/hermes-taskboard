@@ -266,21 +266,18 @@ def test_title_required(page: Page):
     page.locator(".modal-footer button:has-text('Cancel')").click()
 
 
-@test("#2 Description editor: Write/Preview tabs + image gating by OSS")
+@test("#2 Description editor: Write/Preview tabs + local upload without OSS")
 def test_editor_controls(page: Page):
     page.locator(".column[data-status='draft'] button:has-text('New Task')").click()
     page.wait_for_selector(".modal-header h2")
     toolbar = page.locator(".desc-toolbar").first
     assert toolbar.locator("button:has-text('Write')").count() > 0
     assert toolbar.locator("button:has-text('Preview')").count() > 0
-    # Image upload is hidden unless OSS is configured — we never configure it
-    # in tests, so the button must be absent.
-    assert toolbar.locator("button:has-text('Insert image')").count() == 0, (
-        "Insert image button should be hidden when OSS is not configured"
+    assert toolbar.locator("button:has-text('Insert file')").count() == 1, (
+        "Insert file button should be available with local storage"
     )
-    # The hint should explain why it's off.
     hint = page.locator(".desc-hint").first.inner_text().lower()
-    assert "oss" in hint or "上传" in hint, f"hint must explain gating: {hint!r}"
+    assert "local" in hint or "本机" in hint, f"hint must explain local storage: {hint!r}"
     # Write → Preview roundtrip still works.
     page.locator("textarea").first.fill("# hi\n\n**bold** text")
     toolbar.locator("button:has-text('Preview')").click()
@@ -555,16 +552,17 @@ def test_sound_preview_buttons(page: Page):
     page.locator(".modal .modal-header-actions button.ghost").first.click()
 
 
-@test("POST /api/uploads returns 503 when OSS is not configured")
-def test_uploads_gated(page: Page):
+@test("POST /api/uploads uses local storage when OSS is not configured")
+def test_uploads_local(page: Page):
     res = page.evaluate("""async () => {
       const fd = new FormData();
       fd.append('file', new Blob([new Uint8Array([137,80,78,71])], {type:'image/png'}), 'x.png');
       const r = await fetch('/api/uploads', {method:'POST', body: fd});
       return { status: r.status, body: await r.json().catch(() => null) };
     }""")
-    assert res["status"] == 503, f"expected 503 without OSS, got {res}"
-    assert res["body"] and res["body"].get("code") in ("upload_disabled", "image_upload_disabled"), res
+    assert res["status"] == 200, f"expected local upload without OSS, got {res}"
+    assert res["body"] and res["body"].get("storage") == "local", res
+    assert str(res["body"].get("url", "")).startswith("/uploads/"), res
 
 
 @test("#3 attempt list collapsed when there are no attempts yet (single-pane)")
@@ -730,8 +728,8 @@ def main():
         js_errors = []
 
         def _is_expected(text: str) -> bool:
-            # The uploads-gating test triggers 503, unauthenticated initial load triggers 401
-            return any(code in text for code in ["503", "401", "400", "upload_disabled", "image_upload_disabled"])
+            # Unauthenticated initial load can produce a transient 401.
+            return any(code in text for code in ["401", "400"])
 
         page.on("pageerror", lambda err: js_errors.append(str(err)))
         page.on(
@@ -767,7 +765,7 @@ def main():
         test_optional_markers(page)
         test_task_modal_overlay_noclose(page)
         test_new_task_overlay_noclose(page)
-        test_uploads_gated(page)
+        test_uploads_local(page)
         test_attempt_list_toggle(page)
         test_sound_preview_buttons(page)
         test_card_animation_classes(page)

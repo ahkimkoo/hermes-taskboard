@@ -1,3 +1,12 @@
+## Unreleased
+
+### Local uploads without OSS
+
+- Files now use authenticated per-user local storage under `data/{username}/uploads/` when OSS is disabled.
+- Local Markdown images are converted to Hermes Responses API `input_image` data URLs at dispatch time; missing, unsupported, oversized, or over-budget image sets fail closed before a Hermes run starts.
+- Aliyun OSS remains an optional remote-storage override for public URLs and cross-machine sharing.
+- The upload UI is available without OSS and the bilingual help text reflects the local-first behavior.
+
 # Changelog
 
 All notable changes are tracked here, grouped by date.

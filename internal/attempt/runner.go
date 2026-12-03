@@ -6,9 +6,14 @@ package attempt
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -348,7 +353,7 @@ func (r *Runner) Start(ctx context.Context, username, taskID, serverID string) (
 	}
 	initialInput := fmt.Sprintf("[tb-%s] # Task\n%s\n\n%s", idPrefix, task.Title, desc)
 
-		if task.Status != store.StatusExecute {
+	if task.Status != store.StatusExecute {
 		if err := r.Board.Transition(ctx, st, taskID, store.StatusExecute, board.KindAuto, "attempt_started"); err != nil {
 			slog.Error("attempt_started transition failed", "task_id", taskID, "from", task.Status, "to", "execute", "err", err)
 		}
@@ -522,10 +527,15 @@ func (r *Runner) runOnce(ctx context.Context, username, attemptID, input string,
 	if err != nil {
 		return err
 	}
+	reqInput, err := r.responseInput(username, input)
+	if err != nil {
+		r.logSystemEvent(username, attemptID, "local_media_error", map[string]any{"message": err.Error()})
+		return err
+	}
 	req := hermes.ResponseRequest{
 		Conversation: att.ID,
 		Model:        att.Model,
-		Input:        input,
+		Input:        reqInput,
 		Stream:       true,
 	}
 	if meta, _ := fs.LoadAttemptMeta(attemptID); meta != nil && meta.Session.LatestResponseID != "" {
@@ -632,6 +642,84 @@ func (r *Runner) runOnce(ctx context.Context, username, attemptID, input string,
 }
 
 var errAbnormalDisconnect = errors.New("abnormal SSE disconnect; awaiting auto-resume")
+
+const (
+	maxInlineImageBytes      = 5 * 1024 * 1024
+	maxInlineImagesTotalSize = 5 * 1024 * 1024
+)
+
+var localImageMarkdownRE = regexp.MustCompile(`!\[([^\]]*)\]\(/uploads/([A-Za-z0-9._-]+)\)`)
+
+// responseInput converts authenticated, locally-stored image Markdown into
+// OpenAI Responses input_image parts. Remote/OSS Markdown remains text: the
+// provider can fetch those public URLs directly. A local image that cannot be
+// materialized is a hard error: the task must not run while silently losing
+// user-supplied visual context.
+func (r *Runner) responseInput(username, input string) (any, error) {
+	matches := localImageMarkdownRE.FindAllStringSubmatchIndex(input, -1)
+	if len(matches) == 0 {
+		return input, nil
+	}
+
+	type imagePart struct {
+		markdown string
+		url      string
+	}
+	images := make([]imagePart, 0, len(matches))
+	var totalImageBytes int64
+	for _, match := range matches {
+		markdown := input[match[0]:match[1]]
+		name := input[match[4]:match[5]]
+		path := filepath.Join(r.FS.UserRoot(username), "uploads", name)
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("local image %q unavailable: %w", name, err)
+		}
+		if info.Size() > maxInlineImageBytes {
+			return nil, fmt.Errorf("local image %q is %d bytes; maximum inline size is %d", name, info.Size(), maxInlineImageBytes)
+		}
+		totalImageBytes += info.Size()
+		if totalImageBytes > maxInlineImagesTotalSize {
+			return nil, fmt.Errorf("combined local images are %d bytes; maximum inline total is %d", totalImageBytes, maxInlineImagesTotalSize)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, fmt.Errorf("local image %q unreadable: %w", name, err)
+		}
+		mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(name)))
+		if mimeType == "" || !strings.HasPrefix(mimeType, "image/") {
+			return nil, fmt.Errorf("local upload %q is not a supported image", name)
+		}
+		if semi := strings.IndexByte(mimeType, ';'); semi >= 0 {
+			mimeType = mimeType[:semi]
+		}
+		if mimeType == "image/svg+xml" {
+			return nil, fmt.Errorf("local image %q uses SVG; raster PNG/JPEG/WebP/GIF is required for multimodal input", name)
+		}
+		images = append(images, imagePart{
+			markdown: markdown,
+			url:      "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data),
+		})
+	}
+	if len(images) == 0 {
+		return input, nil
+	}
+
+	text := input
+	parts := make([]any, 0, len(images)+1)
+	for _, image := range images {
+		text = strings.Replace(text, image.markdown, "", 1)
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		text = "Please inspect the attached image(s)."
+	}
+	parts = append(parts, map[string]any{"type": "input_text", "text": text})
+	for _, image := range images {
+		parts = append(parts, map[string]any{"type": "input_image", "image_url": image.url})
+	}
+	return []any{map[string]any{"role": "user", "content": parts}}, nil
+}
 
 // handleEvent is the single routing point for a Hermes SSE event.
 func (r *Runner) handleEvent(username, attemptID string, e hermes.Event) {
