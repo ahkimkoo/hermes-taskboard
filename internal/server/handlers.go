@@ -775,16 +775,18 @@ func writeSSE(w http.ResponseWriter, seq uint64, event string, data map[string]a
 // ---------------- servers (hermes) ----------------
 
 type serverDTO struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	BaseURL       string `json:"base_url"`
-	HasAPIKey     bool   `json:"has_api_key"`
-	IsDefault     bool   `json:"is_default"`
-	MaxConcurrent int    `json:"max_concurrent"`
-	Profile       string `json:"profile"`
-	Shared        bool   `json:"shared"`
-	OwnerUsername string `json:"owner_username"`
-	Mine          bool   `json:"mine"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	BaseURL           string `json:"base_url"`
+	HasAPIKey         bool   `json:"has_api_key"`
+	IsDefault         bool   `json:"is_default"`
+	MaxConcurrent     int    `json:"max_concurrent"`
+	Model             string `json:"model"`
+	Profile           string `json:"profile"`
+	LoadBalanceWeight int    `json:"load_balance_weight"`
+	Shared            bool   `json:"shared"`
+	OwnerUsername     string `json:"owner_username"`
+	Mine              bool   `json:"mine"`
 }
 
 func (s *Server) hListServers(w http.ResponseWriter, r *http.Request) {
@@ -798,27 +800,31 @@ func (s *Server) hListServers(w http.ResponseWriter, r *http.Request) {
 	for _, v := range views {
 		out = append(out, serverDTO{
 			ID: v.ID, Name: v.Name, BaseURL: v.BaseURL,
-			HasAPIKey:     v.HasAPIKey,
-			IsDefault:     v.IsDefault,
-			MaxConcurrent: v.MaxConcurrent,
-			Profile:       v.Profile,
-			Shared:        v.Shared,
-			OwnerUsername: v.OwnerUsername,
-			Mine:          v.Mine,
+			HasAPIKey:         v.HasAPIKey,
+			IsDefault:         v.IsDefault,
+			MaxConcurrent:     v.MaxConcurrent,
+			Model:             firstNonEmptyString(v.Model, v.Profile, config.HermesDefaultAgent),
+			Profile:           firstNonEmptyString(v.Model, v.Profile, config.HermesDefaultAgent),
+			LoadBalanceWeight: v.LoadBalanceWeight,
+			Shared:            v.Shared,
+			OwnerUsername:     v.OwnerUsername,
+			Mine:              v.Mine,
 		})
 	}
 	writeJSON(w, 200, map[string]any{"servers": out})
 }
 
 type serverUpsertReq struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	BaseURL       string `json:"base_url"`
-	APIKey        string `json:"api_key,omitempty"`
-	IsDefault     bool   `json:"is_default"`
-	MaxConcurrent int    `json:"max_concurrent,omitempty"`
-	Profile       string `json:"profile,omitempty"`
-	Shared        bool   `json:"shared"`
+	ID                string `json:"id"`
+	Name              string `json:"name"`
+	BaseURL           string `json:"base_url"`
+	APIKey            string `json:"api_key,omitempty"`
+	IsDefault         bool   `json:"is_default"`
+	MaxConcurrent     int    `json:"max_concurrent,omitempty"`
+	Model             string `json:"model,omitempty"`
+	Profile           string `json:"profile,omitempty"`
+	LoadBalanceWeight *int   `json:"load_balance_weight"`
+	Shared            bool   `json:"shared"`
 }
 
 func (s *Server) hCreateServer(w http.ResponseWriter, r *http.Request) {
@@ -836,6 +842,14 @@ func (s *Server) hCreateServer(w http.ResponseWriter, r *http.Request) {
 	if req.ID == "" || req.BaseURL == "" {
 		writeErr(w, 400, errors.New("id and base_url required"))
 		return
+	}
+	if req.LoadBalanceWeight != nil && *req.LoadBalanceWeight <= 0 {
+		writeErr(w, 400, errors.New("load_balance_weight must be greater than zero"))
+		return
+	}
+	weight := 1
+	if req.LoadBalanceWeight != nil {
+		weight = *req.LoadBalanceWeight
 	}
 	// Only SHARED server ids have to be globally unique (hermes.Pool
 	// keys clients by id, so two users exposing the same shared id
@@ -875,9 +889,11 @@ func (s *Server) hCreateServer(w http.ResponseWriter, r *http.Request) {
 		uc.HermesServers = append(uc.HermesServers, userdir.HermesServer{
 			ID: req.ID, Name: req.Name, BaseURL: req.BaseURL,
 			APIKey: req.APIKey, IsDefault: req.IsDefault,
-			MaxConcurrent: req.MaxConcurrent,
-			Profile:       req.Profile,
-			Shared:        req.Shared,
+			MaxConcurrent:     req.MaxConcurrent,
+			Model:             strings.TrimSpace(firstNonEmptyString(req.Model, req.Profile)),
+			Profile:           strings.TrimSpace(firstNonEmptyString(req.Model, req.Profile)),
+			LoadBalanceWeight: weight,
+			Shared:            req.Shared,
 		})
 		return nil
 	})
@@ -942,6 +958,10 @@ func (s *Server) hUpdateServer(w http.ResponseWriter, r *http.Request, id string
 			return
 		}
 	}
+	if req.LoadBalanceWeight != nil && *req.LoadBalanceWeight <= 0 {
+		writeErr(w, 400, errors.New("load_balance_weight must be greater than zero"))
+		return
+	}
 	err := s.Users.Mutate(me.Username, func(uc *userdir.UserConfig) error {
 		for i := range uc.HermesServers {
 			if uc.HermesServers[i].ID != id {
@@ -965,9 +985,12 @@ func (s *Server) hUpdateServer(w http.ResponseWriter, r *http.Request, id string
 			if req.MaxConcurrent != 0 {
 				sv.MaxConcurrent = req.MaxConcurrent
 			}
-			// Profile is a simple string; empty means "leave unchanged".
-			if req.Profile != "" {
-				sv.Profile = req.Profile
+			if model := strings.TrimSpace(firstNonEmptyString(req.Model, req.Profile)); model != "" {
+				sv.Model = model
+				sv.Profile = model
+			}
+			if req.LoadBalanceWeight != nil {
+				sv.LoadBalanceWeight = *req.LoadBalanceWeight
 			}
 			sv.Shared = req.Shared
 			if req.IsDefault {
@@ -1659,6 +1682,15 @@ func copyTo(w http.ResponseWriter, r interface{ Read([]byte) (int, error) }) {
 			return
 		}
 	}
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 func setContentType(w http.ResponseWriter, path string) {

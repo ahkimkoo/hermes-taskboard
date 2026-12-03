@@ -32,9 +32,14 @@ type Runner struct {
 	Pool   *hermes.Pool
 	Hub    *sse.Hub
 	Board  *board.Service
+	router *weightedRouter
 
-	mu     sync.Mutex
-	active map[string]*runCtx // attempt_id → live context
+	healthMu    sync.Mutex
+	healthCache map[string]backendHealth
+
+	mu      sync.Mutex
+	active  map[string]*runCtx // attempt_id → live context
+	startMu sync.Mutex
 }
 
 type runCtx struct {
@@ -45,11 +50,19 @@ type runCtx struct {
 	running   bool
 }
 
+type backendHealth struct {
+	ok        bool
+	checkedAt time.Time
+}
+
+const backendHealthTTL = 30 * time.Second
+
 func New(cfg *config.Store, stores *store.Manager, fs *fsstore.Manager, users *userdir.Manager, pool *hermes.Pool, hub *sse.Hub, b *board.Service) *Runner {
 	return &Runner{
 		Cfg: cfg, Stores: stores, FS: fs, Users: users,
 		Pool: pool, Hub: hub, Board: b,
-		active: map[string]*runCtx{},
+		active: map[string]*runCtx{}, router: newWeightedRouter(),
+		healthCache: map[string]backendHealth{},
 	}
 }
 
@@ -279,6 +292,9 @@ func (r *Runner) resumeLoop(ctx context.Context, username, attemptID, runID stri
 // fully determines which Hermes profile the run targets (each API
 // server is tied to exactly one profile per Hermes docs).
 func (r *Runner) Start(ctx context.Context, username, taskID, serverID string) (*store.Attempt, error) {
+	r.startMu.Lock()
+	defer r.startMu.Unlock()
+
 	st, err := r.Stores.Get(username)
 	if err != nil {
 		return nil, err
@@ -287,15 +303,11 @@ func (r *Runner) Start(ctx context.Context, username, taskID, serverID string) (
 	if err != nil {
 		return nil, err
 	}
-	sv, effModel := r.resolveServerModel(username, firstNonEmpty(serverID, task.PreferredServer))
-	if sv == nil {
-		return nil, errors.New("no hermes server configured")
-	}
-	if effModel == "" {
-		return nil, errors.New("no model resolvable")
-	}
-
 	cfg := r.Cfg.Snapshot()
+	sv, effModel, err := r.resolveDispatchTarget(ctx, username, task, serverID)
+	if err != nil {
+		return nil, err
+	}
 
 	// Global concurrency aggregates across ALL users' DBs.
 	allUsers := r.allUsernames()
@@ -348,7 +360,7 @@ func (r *Runner) Start(ctx context.Context, username, taskID, serverID string) (
 	}
 	initialInput := fmt.Sprintf("[tb-%s] # Task\n%s\n\n%s", idPrefix, task.Title, desc)
 
-		if task.Status != store.StatusExecute {
+	if task.Status != store.StatusExecute {
 		if err := r.Board.Transition(ctx, st, taskID, store.StatusExecute, board.KindAuto, "attempt_started"); err != nil {
 			slog.Error("attempt_started transition failed", "task_id", taskID, "from", task.Status, "to", "execute", "err", err)
 		}
@@ -790,11 +802,97 @@ func (r *Runner) resolveServerModel(username, preferredServer string) (*userdir.
 	if sv == nil {
 		return nil, ""
 	}
-	profile := sv.Profile
-	if profile == "" {
-		profile = config.HermesDefaultAgent
+	return sv, serverModel(*sv)
+}
+
+// resolveDispatchTarget keeps explicit task/server choices pinned. Unpinned
+// tasks use smooth weighted round-robin over visible backends that still have
+// capacity; a full backend is skipped for this dispatch.
+func (r *Runner) resolveDispatchTarget(ctx context.Context, username string, task *store.Task, serverOverride string) (*userdir.HermesServer, string, error) {
+	explicit := firstNonEmpty(serverOverride, task.PreferredServer)
+	if explicit != "" {
+		_, selected, usable, found := r.Users.FindServer(username, explicit)
+		if !found || !usable {
+			return nil, "", fmt.Errorf("hermes server %q not configured", explicit)
+		}
+		return &selected, serverModel(selected), nil
 	}
-	return sv, profile
+
+	views := r.Users.VisibleServers(username)
+	if len(views) == 0 {
+		return nil, "", errors.New("no hermes server configured")
+	}
+	allUsers := r.allUsernames()
+	candidates := make([]weightedCandidate, 0, len(views))
+	byID := make(map[string]userdir.HermesServer, len(views))
+	seenIDs := make(map[string]struct{}, len(views))
+	for _, view := range views {
+		sv := view.HermesServer
+		if _, seen := seenIDs[sv.ID]; seen {
+			// VisibleServers lists the viewer's own entries first. Preserve
+			// that shadowing rule when another user's shared server reuses a
+			// private ID instead of silently routing with the other owner's key.
+			continue
+		}
+		seenIDs[sv.ID] = struct{}{}
+		model := serverModel(sv)
+		_, active, _, err := r.Stores.ActiveCounts(ctx, allUsers, sv.ID, model)
+		if err != nil {
+			return nil, "", err
+		}
+		if active >= sv.MaxConcurrent {
+			continue
+		}
+		if !r.backendHealthy(ctx, sv) {
+			continue
+		}
+		byID[sv.ID] = sv
+		candidates = append(candidates, weightedCandidate{Key: sv.ID, Weight: sv.LoadBalanceWeight})
+	}
+	key, ok := r.router.pick(username, candidates)
+	if !ok {
+		return nil, "", Concurrency("server")
+	}
+	sv := byID[key]
+	return &sv, serverModel(sv), nil
+}
+
+func serverModel(sv userdir.HermesServer) string {
+	if strings.TrimSpace(sv.Model) != "" {
+		return strings.TrimSpace(sv.Model)
+	}
+	if strings.TrimSpace(sv.Profile) != "" {
+		return strings.TrimSpace(sv.Profile)
+	}
+	return config.HermesDefaultAgent
+}
+
+func (r *Runner) backendHealthy(ctx context.Context, sv userdir.HermesServer) bool {
+	now := time.Now()
+	cacheKey := sv.ID + "\x00" + strings.TrimRight(sv.BaseURL, "/")
+	r.healthMu.Lock()
+	cached, ok := r.healthCache[cacheKey]
+	if ok && now.Sub(cached.checkedAt) < backendHealthTTL {
+		r.healthMu.Unlock()
+		return cached.ok
+	}
+	r.healthMu.Unlock()
+
+	client, err := r.Pool.Get(sv.ID)
+	if err != nil || client.BaseURL != strings.TrimRight(sv.BaseURL, "/") {
+		// A just-edited backend can race the pool reload. Probe the selected
+		// endpoint directly rather than consulting a stale client by id.
+		client = hermes.NewClient(sv.ID, sv.BaseURL, r.Users.DecryptedAPIKey(&sv))
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	status, err := client.Health(checkCtx)
+	healthy := err == nil && status.OK
+
+	r.healthMu.Lock()
+	r.healthCache[cacheKey] = backendHealth{ok: healthy, checkedAt: now}
+	r.healthMu.Unlock()
+	return healthy
 }
 
 // allUsernames returns every cached username. Primarily used by

@@ -86,8 +86,12 @@ type HermesServer struct {
 	APIKeyEnc     string `yaml:"api_key_enc,omitempty" json:"-"` // stored form
 	IsDefault     bool   `yaml:"is_default" json:"is_default"`
 	MaxConcurrent int    `yaml:"max_concurrent" json:"max_concurrent"`
-	Profile       string `yaml:"profile,omitempty" json:"profile,omitempty"`
-	Shared        bool   `yaml:"shared" json:"shared"`
+	Model         string `yaml:"model,omitempty" json:"model,omitempty"`
+	// Profile is the legacy name for Model. It remains in the schema so
+	// existing configs and older clients keep working during migration.
+	Profile           string `yaml:"profile,omitempty" json:"profile,omitempty"`
+	LoadBalanceWeight int    `yaml:"load_balance_weight,omitempty" json:"load_balance_weight"`
+	Shared            bool   `yaml:"shared" json:"shared"`
 
 	// LegacyModels is a read-only migration shim. v0.3.16 and earlier
 	// stored multiple HermesModel profiles per server; normalizeUser
@@ -354,8 +358,10 @@ func (m *Manager) Delete(username string) error {
 }
 
 // SetDisabled toggles the disabled sentinel for username.
-//   disabled=true  → creates data/{username}/disabled
-//   disabled=false → removes it
+//
+//	disabled=true  → creates data/{username}/disabled
+//	disabled=false → removes it
+//
 // Does not affect cookies — disabled users fail every auth middleware
 // check until the flag is cleared.
 func (m *Manager) SetDisabled(username string, disabled bool) error {
@@ -611,6 +617,7 @@ func (m *Manager) TagByName(viewer, name string) (owner string, tag Tag, mine, f
 //  2. viewer's first server
 //  3. any shared server marked is_default from other users
 //  4. any shared server
+//
 // Returns nil when no usable server exists yet.
 func (m *Manager) DefaultServer(viewer string) *ServerView {
 	views := m.VisibleServers(viewer)
@@ -665,6 +672,9 @@ func normalizeUser(u *UserConfig) {
 		if sv.MaxConcurrent <= 0 {
 			sv.MaxConcurrent = 10
 		}
+		if sv.LoadBalanceWeight <= 0 {
+			sv.LoadBalanceWeight = 1
+		}
 		if sv.IsDefault {
 			if seenDefault {
 				sv.IsDefault = false
@@ -686,6 +696,12 @@ func normalizeUser(u *UserConfig) {
 					}
 				}
 			}
+		}
+		if sv.Model == "" {
+			sv.Model = sv.Profile
+		}
+		if sv.Profile == "" {
+			sv.Profile = sv.Model
 		}
 		// Whether migrated or always empty, never keep the legacy
 		// slice on the in-memory record so the next SaveUser emits

@@ -351,8 +351,8 @@ const NewTaskModal = {
           <div class="form-row">
             <label>{{ $t('field.server') }} <span class="optional">({{ $t('field.optional') }})</span></label>
             <select v-model="form.preferred_server">
-              <option value="">{{ $t('field.default') }}</option>
-              <option v-for="s in $root.state.servers" :key="s.id" :value="s.id">{{ s.name || s.id }}</option>
+              <option value="">{{ $t('field.auto_load_balance') }}</option>
+              <option v-for="s in $root.state.servers" :key="s.id" :value="s.id">{{ s.name || s.id }} · {{ s.model || s.profile || 'hermes-agent' }}</option>
             </select>
           </div>
           <div class="form-row">
@@ -688,7 +688,7 @@ const TaskModal = {
       const id = this.form.preferred_server;
       const s = this.$root.state.servers.find((x) => x.id === id);
       if (!s) return '';
-      return s.profile || 'hermes-agent';
+      return s.model || s.profile || 'hermes-agent';
     },
     isArchive() { return this.task && this.task.status === 'archive'; },
     moveTargets() {
@@ -832,9 +832,9 @@ const TaskModal = {
             <div class="form-row">
               <label>{{ $t('field.server') }} <span class="optional">({{ $t('field.optional') }})</span></label>
               <select v-model="form.preferred_server">
-                <option value="">{{ $t('field.default') }}</option>
+                <option value="">{{ $t('field.auto_load_balance') }}</option>
                 <option v-for="s in $root.state.servers" :key="s.id" :value="s.id">
-                  {{ s.name || s.id }}<span v-if="s.profile"> · {{ s.profile }}</span>
+                  {{ s.name || s.id }} · {{ s.model || s.profile || 'hermes-agent' }}
                 </option>
               </select>
             </div>
@@ -1047,7 +1047,7 @@ const TaskModal = {
       } catch { return ts; }
     },
     serverDisplay(id) {
-      if (!id) return t('field.default');
+      if (!id) return t('field.auto_load_balance');
       const sv = (this.$root.state.servers || []).find((s) => s.id === id);
       return sv ? (sv.name || sv.id) : id;
     },
@@ -1372,7 +1372,7 @@ const SettingsModal = {
                 <table class="tbl">
                   <thead><tr>
                     <th>ID</th><th>{{ $t('th.name') }}</th><th>{{ $t('th.base_url') }}</th>
-                    <th>{{ $t('th.profile') }}</th><th>{{ $t('th.default') }}</th>
+                    <th>{{ $t('th.model') }}</th><th>{{ $t('th.load_balance_weight') }}</th><th>{{ $t('th.default') }}</th>
                     <th>{{ $t('th.shared') }}</th><th></th>
                   </tr></thead>
                   <tbody>
@@ -1380,7 +1380,8 @@ const SettingsModal = {
                       <td>{{ s.id }}</td>
                       <td>{{ s.name }}</td>
                       <td><code>{{ s.base_url }}</code></td>
-                      <td>{{ s.profile || 'hermes-agent' }}</td>
+                      <td>{{ s.model || s.profile || 'hermes-agent' }}</td>
+                      <td>{{ s.load_balance_weight || 1 }}</td>
                       <td>{{ s.is_default ? '✓' : '' }}</td>
                       <td>{{ s.shared ? '✓' : '' }}<span v-if="!s.mine" class="muted"> ({{ $t('field.shared_by_other') }})</span></td>
                       <td>
@@ -1405,11 +1406,14 @@ const SettingsModal = {
                     <input type="password" v-model="editServer.api_key" :placeholder="$t('field.api_key_placeholder')">
                   </div>
                   <div class="form-row">
-                    <label>{{ $t('settings.profile_label') }}</label>
-                    <input type="text" v-model="editServer.profile" placeholder="hermes-agent">
-                    <div class="desc-hint">{{ $t('settings.profile_hint') }}</div>
+                    <label>{{ $t('settings.model_label') }}</label>
+                    <input type="text" v-model="editServer.model" :placeholder="$t('settings.model_placeholder')">
+                    <div class="desc-hint">{{ $t('settings.model_hint') }}</div>
                   </div>
-                  <div class="form-row"><label>{{ $t('settings.max_concurrent_server') }}</label><input type="number" v-model.number="editServer.max_concurrent"></div>
+                  <div class="form-inline">
+                    <div class="form-row" style="flex:1"><label>{{ $t('settings.max_concurrent_server') }}</label><input type="number" min="1" v-model.number="editServer.max_concurrent"></div>
+                    <div class="form-row" style="flex:1"><label>{{ $t('settings.load_balance_weight') }}</label><input type="number" min="1" v-model.number="editServer.load_balance_weight"><div class="desc-hint">{{ $t('settings.load_balance_weight_hint') }}</div></div>
+                  </div>
                   <div v-if="isAdmin" class="form-row"><label><input type="checkbox" v-model="editServer.is_default"> {{ $t('settings.default_server') }}</label></div>
                   <div class="form-row"><label><input type="checkbox" v-model="editServer.shared"> {{ $t('field.shared_label') }}</label>
                     <div class="desc-hint">{{ $t('field.shared_hint_server') }}</div>
@@ -1696,12 +1700,18 @@ API_SERVER_PORT=8642</pre>
     },
     editServerInit(s) {
       if (s) {
-        this.editServer = { ...s, api_key: '', __edit: true };
+        this.editServer = {
+          ...s,
+          api_key: '',
+          model: s.model || s.profile || 'hermes-agent',
+          load_balance_weight: s.load_balance_weight || 1,
+          __edit: true,
+        };
       } else {
         this.editServer = {
           id: '', name: '', base_url: 'http://127.0.0.1:8642',
           api_key: '', is_default: false, max_concurrent: 10,
-          profile: '',
+          model: 'hermes-agent', load_balance_weight: 1,
           shared: false,
         };
       }
@@ -1713,7 +1723,8 @@ API_SERVER_PORT=8642</pre>
           id: s.id, name: s.name, base_url: s.base_url,
           api_key: s.api_key || '', is_default: !!s.is_default,
           max_concurrent: s.max_concurrent || 10,
-          profile: (s.profile || '').trim(),
+          model: (s.model || '').trim(),
+          load_balance_weight: Math.max(1, Number(s.load_balance_weight) || 1),
           shared: !!s.shared,
         };
         if (s.__edit) await api('/api/servers/' + s.id, { method: 'PATCH', body: payload });
@@ -2042,7 +2053,7 @@ const ChatWorkspace = {
                 <div class="form-row" style="flex:1"><label>{{ $t('field.priority') }}</label><select v-model.number="form.priority"><option v-for="p in [1,2,3,4,5]" :key="p" :value="p">P{{ p }}</option></select></div>
                 <div class="form-row" style="flex:1"><label>{{ $t('field.trigger') }}</label><select v-model="form.trigger_mode"><option value="auto">{{ $t('field.trigger.auto') }}</option><option value="manual">{{ $t('field.trigger.manual') }}</option></select></div>
               </div>
-              <div class="form-row"><label>{{ $t('field.server') }}</label><select v-model="form.preferred_server"><option value="">{{ $t('field.default') }}</option><option v-for="s in $root.state.servers" :key="s.id" :value="s.id">{{ s.name || s.id }}</option></select></div>
+              <div class="form-row"><label>{{ $t('field.server') }}</label><select v-model="form.preferred_server"><option value="">{{ $t('field.auto_load_balance') }}</option><option v-for="s in $root.state.servers" :key="s.id" :value="s.id">{{ s.name || s.id }} · {{ s.model || s.profile || 'hermes-agent' }}</option></select></div>
               <div class="form-row"><label>{{ $t('field.tags') }}</label><tag-input v-model="form.tags" :placeholder="$t('placeholder.tags')"></tag-input></div>
               <div class="form-row"><label>{{ $t('field.dependencies') }}</label><dependency-picker v-model="form.dependencies" :candidates="depCandidates"></dependency-picker></div>
               <div class="edit-actions">
@@ -2155,7 +2166,7 @@ const ChatWorkspace = {
       catch { return ts; }
     },
     serverDisplay(id) {
-      if (!id) return t('field.default');
+      if (!id) return t('field.auto_load_balance');
       const sv = (this.$root.state.servers || []).find((s) => s.id === id);
       return sv ? (sv.name || sv.id) : id;
     },
